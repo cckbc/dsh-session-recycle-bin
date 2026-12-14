@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session Recycle Bin",
-    "description": "Adds Delete session to a Session's row menu and hover button: it moves the session into a 15-day recycle bin you can restore from or purge."
+    "description": "Adds Delete session to the session row menu. Deleted sessions go to a local recycle bin with a 15-day default retention (adjustable to 7, 15 or 30 days), where they can be restored or permanently deleted."
   }
 }

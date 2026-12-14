@@ -59,14 +59,30 @@ window.__ModuleLoader__.load({
     const ENDPOINT = '/plugins/dsh-delete-session/session';
 
     /**
-     * Menu position: after the shipped Copy Session ID row (order 450), which
-     * the app keeps last among its own items — the delete row is the last thing
-     * in the menu, and it has to stay there when the app adds another row.
+     * Legacy menu position: after the shipped Copy Session ID row (order 450),
+     * which the app keeps last among its own items. On the 0.3.0 shared context
+     * menu this row is hidden and the plugin's contribution below sits after
+     * the built-in Archive action instead; this fallback stays for older hosts.
      */
     const MENU_ORDER = 500;
 
+    /**
+     * Shared context-menu position: below the built-in Archive action, which is
+     * a footer action at order 600 (`session.archive` in ui-workspace).
+     */
+    const SHARED_MENU_ORDER = 700;
+
+    /** Id of this plugin's shared Session-menu contribution. */
+    const SHARED_MENU_ID = 'plugin.delete-session';
+
+    /** Key of the trash glyph in the shared context menu's icon slot. */
+    const SHARED_MENU_ICON_KEY = 'plugin.delete-session.trash';
+
     /** Settings position: after the shipped Agent presets row (order 20). */
     const SETTINGS_ORDER = 25;
+
+    /** Settings section id, shared by the page and its navigation glyph. */
+    const SETTINGS_SECTION_ID = 'delete-session-recycle-bin';
 
     /** Row-action position: after the shipped Pin hover button (order 200). */
     const ROW_ACTION_ORDER = 250;
@@ -139,6 +155,17 @@ window.__ModuleLoader__.load({
      * Cordis throws on a property the plugin did not declare in `inject`.
      */
     let clientContext = null;
+
+    /**
+     * Whether the shared Session-menu action is mounted.
+     *
+     * On 0.3.0 the legacy slot row is still what the context-menu renderer
+     * mounts, but it renders before the built-in Archive action. The plugin
+     * contributes the real action through `contextMenus` instead, positioned
+     * after Archive; while that contribution is live the legacy row renders
+     * nothing so the menu has exactly one delete entry.
+     */
+    let sharedSessionMenuActive = false;
 
     /** Translate one key; before `apply` binds the seat, the key is the text. */
     function text(key, params) {
@@ -332,13 +359,17 @@ window.__ModuleLoader__.load({
     };
 
     /**
-     * Destructive RESTYLING of the host's own menu row, expressed through the
-     * host's class names.
+     * Destructive RESTYLING of this plugin's own fallback menu row, expressed
+     * through the host's class names.
      *
-     * The row wears the host's real `item` / `itemIcon` / `itemLabel` classes,
-     * so every metric that makes it sit correctly in the shipped Pin / Rename /
-     * Fork / Archive list comes from the host's stylesheet — this plugin adds
-     * only the danger colour, and cannot drift from a hand-copied duplicate.
+     * The preferred row is the host's own `MenuItemButton` with `danger: true`,
+     * which already carries the destructive colouring. This sheet only has to
+     * cover the fallback row (the `.dsds_itemWrap` child). Scoping it to that
+     * wrapper matters: since 0.3.0 the host's one shared context menu renders
+     * its `item` / `itemIcon` / `itemLabel` classes in EVERY menu (Session row,
+     * Session header, account menu, workspace menu and More), so an unscoped
+     * rule turned every item in the application red.
+     *
      * `HOST_ITEM` / `HOST_ICON` are substituted with the hashed class names read
      * off a live host row, because those names change between builds.
      */
@@ -350,14 +381,14 @@ window.__ModuleLoader__.load({
       //   `.danger:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger)}`
       // This row is a destructive session action, so it follows the same rule
       // rather than inventing a "red label, grey glyph" variant.
-      '.HOST_ITEM{color:var(--dsw-alias-state-error-primary)}',
-      '.HOST_ITEM .HOST_ICON{color:var(--dsw-alias-state-error-primary)}',
-      '.HOST_ITEM:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger)}',
-      '.HOST_ITEM:focus-visible:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger);outline:none}',
+      '.dsds_itemWrap .HOST_ITEM{color:var(--dsw-alias-state-error-primary)}',
+      '.dsds_itemWrap .HOST_ITEM .HOST_ICON{color:var(--dsw-alias-state-error-primary)}',
+      '.dsds_itemWrap .HOST_ITEM:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger)}',
+      '.dsds_itemWrap .HOST_ITEM:focus-visible:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger);outline:none}',
       // A row whose session is already gone is not actionable, so it drops the
       // danger tone exactly as the host drops a disabled row's emphasis.
-      '.HOST_ITEM:disabled{color:var(--dsw-alias-label-tertiary)}',
-      '.HOST_ITEM:disabled .HOST_ICON{color:var(--dsw-alias-label-tertiary)}',
+      '.dsds_itemWrap .HOST_ITEM:disabled{color:var(--dsw-alias-label-tertiary)}',
+      '.dsds_itemWrap .HOST_ITEM:disabled .HOST_ICON{color:var(--dsw-alias-label-tertiary)}',
     ].join('');
 
     /*
@@ -627,13 +658,30 @@ window.__ModuleLoader__.load({
      */
     const TOMBSTONE_KEY = 'dsh-delete-session:tombstones';
 
+    /**
+     * The Host's session-id shape. The persisted ledger is read back from
+     * browser storage, so its strings are checked before any of them reaches a
+     * CSS selector: a crafted or corrupted value must not be able to close the
+     * attribute selector and rewrite the page's styles.
+     */
+    const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,160}$/;
+    function isSessionId(value) {
+      return typeof value === 'string'
+        && SESSION_ID_PATTERN.test(value)
+        && value !== '.'
+        && !value.includes('..');
+    }
+
+    /** How many hidden ids one `verify` call may carry; the Host's batch limit. */
+    const VERIFY_CHUNK = 500;
+
     /** Read the persisted tombstone ledger, tolerating junk and no storage. */
     function readTombstones() {
       try {
         const raw = window.localStorage.getItem(TOMBSTONE_KEY);
         if (raw === null) return new Set();
         const parsed = JSON.parse(raw);
-        return new Set(Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : []);
+        return new Set(Array.isArray(parsed) ? parsed.filter(isSessionId) : []);
       } catch (error) {
         return new Set();
       }
@@ -1783,17 +1831,34 @@ window.__ModuleLoader__.load({
     async function verifyTombstones() {
       if (removed.size === 0) return false;
       const ids = [...removed];
-      let answer;
-      try {
-        answer = await call('verify', undefined, { sessionIds: ids });
-      } catch (error) {
-        return false;
+      const gone = new Set();
+      // The Host caps one verify call at VERIFY_CHUNK ids. Sending a larger
+      // ledger in one call silently left every id past the cap looking restored
+      // (it was never asked about), so it is asked in pieces instead.
+      for (let start = 0; start < ids.length; start += VERIFY_CHUNK) {
+        let answer;
+        try {
+          const batch = ids.slice(start, start + VERIFY_CHUNK);
+          answer = await call('verify', undefined, { sessionIds: batch });
+        } catch (error) {
+          return false;
+        }
+        if (!Array.isArray(answer.missing)) return false;
+        for (const id of answer.missing) gone.add(String(id));
       }
-      if (!Array.isArray(answer.missing)) return false;
-      const gone = new Set(answer.missing.map((id) => String(id)));
-      const kept = ids.filter((id) => gone.has(id));
-      if (kept.length === removed.size) return false;
-      removed = new Set(kept);
+      // Only ids confirmed still missing stay hidden, and only from the LIVE
+      // ledger: a delete that landed while the answer was in flight must keep
+      // its tombstone rather than be dropped by a stale snapshot.
+      const next = new Set(removed);
+      let changed = false;
+      for (const id of ids) {
+        if (!gone.has(id) && next.has(id)) {
+          next.delete(id);
+          changed = true;
+        }
+      }
+      if (!changed) return false;
+      removed = next;
       writeTombstones(removed);
       publish();
       return true;
@@ -2013,19 +2078,6 @@ window.__ModuleLoader__.load({
      * @param props - the row identity plus the menu-open hook.
      */
     function DeleteSessionMenuItem(props) {
-      try {
-        return renderDeleteSessionMenuItem(props);
-      } catch (error) {
-        lastRowError = String(error && error.message ? error.message : error);
-        throw error;
-      }
-    }
-
-    /**
-     * The row body. Kept separate so the wrapper can record a thrown render.
-     * @param props - the row identity plus the menu-open hook.
-     */
-    function renderDeleteSessionMenuItem(props) {
       // A slot entry that throws is abdicated by the boundary and never comes
       // back, so an unexpected call must degrade instead of crashing.
       if (props === null || typeof props !== 'object' || typeof props.sessionId !== 'string') {
@@ -2037,6 +2089,10 @@ window.__ModuleLoader__.load({
       const isRemoved = state.removed.has(sessionId);
       const isBusy = state.inFlight.has(sessionId);
       const closeMenu = typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState()[1] : undefined;
+      // The 0.3.0 shared menu draws this plugin's footer action instead, below
+      // Archive; keeping this row would show a second Delete and put it above
+      // Archive. Hooks above still run in the same order either way.
+      if (sharedSessionMenuActive) return null;
       const label = isRemoved ? text('menu.deleted') : isBusy ? text('menu.deleting') : text('menu.delete');
       const title = displayTitle === '' ? text('empty') : displayTitle;
       const onSelect = () => {
@@ -2104,12 +2160,15 @@ window.__ModuleLoader__.load({
        * request only asks for the list, so the question, the switch and the button
        * are literally the same ones a single delete has always asked.
        */
-      const ids = request === null
-        ? []
-        : Array.isArray(request.sessionIds) && request.sessionIds.length > 1
-          ? request.sessionIds
-          : [request.sessionId];
-      const many = ids.length > 1;
+      /*
+       * A tick list of ONE session is still the batch shape: it has
+       * `sessionIds` and no `sessionId`. Deciding by length > 1 sent it down the
+       * single-row path, which showed "(untitled)" and called delete with no
+       * session id at all.
+       */
+      const isBatch = request !== null && Array.isArray(request.sessionIds);
+      const ids = request === null ? [] : isBatch ? request.sessionIds : [request.sessionId];
+      const many = isBatch;
       const key = ids.join(',');
       React.useEffect(() => {
         if (key === '') return undefined;
@@ -2223,13 +2282,18 @@ window.__ModuleLoader__.load({
       const request = state.batch;
       const phase = request === null ? '' : request.phase;
       const busy = phase === 'busy';
-      const confirmRef = React.useRef(null);      React.useEffect(() => {
+      const pendingOpen = state.pending !== null;
+      const confirmRef = React.useRef(null);
+      React.useEffect(() => {
         if (phase === '') return undefined;
-        if (!busy && confirmRef.current !== null && typeof confirmRef.current.focus === 'function') {
+        if (!busy && !pendingOpen && confirmRef.current !== null && typeof confirmRef.current.focus === 'function') {
           confirmRef.current.focus();
         }
         const onKeyDown = (event) => {
-          if (event.key === 'Escape' && !busy) {
+          // While the confirmation card is up the tick list is hidden beneath
+          // it; Escape belongs to the card and must only dismiss that, leaving
+          // the picker (and its ticks) to come back.
+          if (event.key === 'Escape' && !busy && !pendingOpen) {
             event.stopPropagation();
             closeBatch();
           }
@@ -2238,7 +2302,7 @@ window.__ModuleLoader__.load({
         return () => {
           window.removeEventListener('keydown', onKeyDown, true);
         };
-      }, [phase, busy]);
+      }, [phase, busy, pendingOpen]);
       if (request === null) return null;
       /*
        * A batch that reached the confirmation is the card's question now, so the
@@ -3080,16 +3144,13 @@ window.__ModuleLoader__.load({
     /*
      * The settings navigation glyph.
      *
-     * The shell draws a nav glyph from a closed table of section ids — see
-     * `navIcon(id)` in `dsh-client-ui-settings-general`: `account`, `models`,
-     * `agent-presets`, `plugins`, `archived-sessions`. Every other id gets the
-     * gear, ours included, because a `settings.section` registration projects
-     * `id` / `order` / `label` and nothing to draw with. Which leaves restyling
-     * the row after the fact. dshmarket's `settings-nav-icon.ts` documents the
-     * same dead end (and notes that dsh-better-sidebar and dsh-skill-mcp-panel
-     * walk out of it the same way); the code below is this plugin's own take on
-     * that route — the technique is shared, nothing here is lifted: no shell
-     * structure is touched, only the row's own appearance.
+     * Since 0.3.0 the settings shell owns a real `settings.section.icon` slot,
+     * and `apply` contributes the bin there. Older shells have no such slot and
+     * draw a gear from a closed table of section ids — see `navIcon(id)` in
+     * `dsh-client-ui-settings-general`. The code below is the fallback for those
+     * versions: it restyles the row after the fact without touching shell
+     * structure. In a row that already carries the slot icon it does nothing,
+     * so the current shell never gets a second glyph from this fallback.
      *
      * The row is recognised by its visible text alone: the label this section
      * registered, in the language currently loaded. The worst case is a gear
@@ -3100,11 +3161,11 @@ window.__ModuleLoader__.load({
      * the stylesheet in `document.head`, the observer that re-runs the claim
      * when the shell redraws the dialog or the language changes — so unloading
      * the fiber takes them away together.
-     *
-     * Delete this the day `settings.section` grows an `icon` field.
      */
     /** Attribute this plugin puts on the one settings row it redraws. */
     const SETTINGS_ROW_TAG = 'data-dsh-delete-session-nav-icon';
+    /** Attribute the `settings.section.icon` contribution puts on its glyph. */
+    const NAV_SLOT_ICON_TAG = 'data-dsh-delete-session-slot-icon';
     /** The settings dialog's nav rows, as the shell renders them. */
     const SETTINGS_NAV_ROWS = '[role="dialog"] nav button';
     /** The box the shell draws every nav glyph in. */
@@ -3133,6 +3194,50 @@ window.__ModuleLoader__.load({
       + '<line x1="10" y1="10" x2="10" y2="17"/>'
       + '<line x1="14" y1="10" x2="14" y2="17"/>'
       + '</svg>';
+
+    /**
+     * The same bin for the `settings.section.icon` slot (0.3.0+).
+     *
+     * The shell draws the button, the label and the icon box; this component
+     * only supplies the glyph and inherits the row's colour through
+     * `currentColor`. The marker attribute lets the older-shell DOM fallback
+     * below recognise that the slot already drew this row's icon.
+     *
+     * @param props - the shell's owner props; `size` is the glyph box in px.
+     * @returns the bin as an inline SVG.
+     */
+    function RecycleBinNavIcon(props) {
+      const requested = props && typeof props.size === 'number' && Number.isFinite(props.size)
+        ? props.size
+        : NAV_GLYPH_PX;
+      const size = Math.max(8, Math.min(64, requested));
+      return React.createElement(
+        'svg',
+        {
+          xmlns: 'http://www.w3.org/2000/svg',
+          width: size,
+          height: size,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 2,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          focusable: 'false',
+          [NAV_SLOT_ICON_TAG]: '',
+        },
+        // lid
+        React.createElement('path', { d: 'M3 6h18' }),
+        // handle
+        React.createElement('path', { d: 'M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2' }),
+        // body
+        React.createElement('path', { d: 'M19 6l-1.5 13.2A2 2 0 0 1 15.5 21h-7a2 2 0 0 1-2-1.8L5 6' }),
+        // the two ribs on the body
+        React.createElement('line', { x1: 10, y1: 10, x2: 10, y2: 17 }),
+        React.createElement('line', { x1: 14, y1: 10, x2: 14, y2: 17 }),
+      );
+    }
 
     /**
      * The mask a stylesheet paints the claimed row with.
@@ -3180,7 +3285,7 @@ window.__ModuleLoader__.load({
         + `-webkit-mask-size:${NAV_GLYPH_PX}px ${NAV_GLYPH_PX}px;mask-size:${NAV_GLYPH_PX}px ${NAV_GLYPH_PX}px;`;
       const box = `content:'';flex:none;width:${NAV_GLYPH_PX}px;height:${NAV_GLYPH_PX}px;`
         + 'background-color:currentColor;';
-      return `[${SETTINGS_ROW_TAG}]>svg{display:none}`
+      return `[${SETTINGS_ROW_TAG}] svg{display:none}`
         + `[${SETTINGS_ROW_TAG}]::before{${mask}${box}}`;
     }
 
@@ -3210,7 +3315,9 @@ window.__ModuleLoader__.load({
           if (stopped) return;
           const label = resolveLabel();
           for (const row of document.querySelectorAll(SETTINGS_NAV_ROWS)) {
-            if (isOurRow(row.textContent, label)) row.setAttribute(SETTINGS_ROW_TAG, '');
+            const slotIconDrawn = typeof row.querySelector === 'function'
+              && row.querySelector('[' + NAV_SLOT_ICON_TAG + ']') !== null;
+            if (!slotIconDrawn && isOurRow(row.textContent, label)) row.setAttribute(SETTINGS_ROW_TAG, '');
             else row.removeAttribute(SETTINGS_ROW_TAG);
           }
         };
@@ -3557,6 +3664,11 @@ window.__ModuleLoader__.load({
           order: MENU_ORDER,
           locale: NS,
         }, DeleteSessionMenuItem));
+        // 0.3.0's shared menu draws data-action icons from this keyed slot.
+        ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+          name: 'contextMenu.icon',
+          key: SHARED_MENU_ICON_KEY,
+        }, TrashIcon));
         ctx.slots.inject('sidebar.workspaces.session.row.action', () => ctx.slots.register({
           name: 'sidebar.workspaces.session.row.action',
           id: 'delete-session-row',
@@ -3586,14 +3698,71 @@ window.__ModuleLoader__.load({
         });
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
-          id: 'delete-session-recycle-bin',
+          id: SETTINGS_SECTION_ID,
           order: SETTINGS_ORDER,
           label: () => ctx.locale.bind(NS)('recycle.nav'),
           locale: NS,
         }, RecycleBinSection));
-        // The shell draws a gear for every third-party section; this swaps in
-        // the recycle mark for the row carrying this section's own label.
+        // The current settings shell has a slot for the nav glyph; older
+        // shells have no such slot, so registration waits harmlessly and the
+        // DOM fallback below draws the old row instead.
+        ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+          name: 'settings.section.icon',
+          id: SETTINGS_SECTION_ID,
+        }, RecycleBinNavIcon));
+        // Older shells draw a gear for every third-party section; this swaps
+        // in the recycle mark for the row carrying this section's own label.
+        // The current shell renders the icon slot above, and this fallback
+        // leaves that row alone.
         drawSettingsNavIcon(ctx, () => ctx.locale.bind(NS)('recycle.nav'));
+        /*
+         * 0.3.0's shared context menu. The service is optional so older hosts
+         * (which only have the legacy slot above) still load this plugin. The
+         * built-in Archive action is a footer action at order 600; this one is
+         * the same shape at 700, which puts Delete directly below Archive.
+         * `afterContent` makes it a footer action after the legacy component
+         * rows rather than one of the rows above them.
+         */
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['contextMenus'], (menuCtx) => {
+            menuCtx.effect(() => {
+              const unregister = menuCtx.contextMenus.register({
+                id: SHARED_MENU_ID,
+                target: 'session',
+                order: SHARED_MENU_ORDER,
+                observe: () => [store],
+                resolve: (target) => {
+                  if (target === null || typeof target !== 'object'
+                    || typeof target.sessionId !== 'string' || target.sessionId === '') {
+                    return [];
+                  }
+                  const state = store.getSnapshot();
+                  const removed = state.removed.has(target.sessionId);
+                  const busy = state.inFlight.has(target.sessionId);
+                  const label = removed ? text('menu.deleted') : busy ? text('menu.deleting') : text('menu.delete');
+                  return [{
+                    id: 'delete',
+                    label: label,
+                    icon: { key: SHARED_MENU_ICON_KEY },
+                    danger: true,
+                    disabled: removed || busy,
+                    afterContent: true,
+                    run: () => {
+                      const current = store.getSnapshot();
+                      if (current.removed.has(target.sessionId) || current.inFlight.has(target.sessionId)) return;
+                      requestDelete(target.sessionId, typeof target.displayTitle === 'string' ? target.displayTitle : '');
+                    },
+                  }];
+                },
+              });
+              sharedSessionMenuActive = true;
+              return () => {
+                sharedSessionMenuActive = false;
+                unregister();
+              };
+            }, 'delete-session: session menu action');
+          });
+        }
         // A sidebar header has no slot to contribute to either, so the batch
         // entry point is put on that row itself (see `drawSidebarBatchButton`).
         drawSidebarBatchButton(ctx);

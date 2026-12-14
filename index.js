@@ -78,7 +78,9 @@ const WORKSPACE_SLUG_PATTERN = /^--[A-Za-z0-9_~-]{1,500}--$/;
  * Whether a value may be used as ONE path segment.
  *
  * `SESSION_ID_PATTERN` alone is not enough: `.` and `..` both match it, and a
- * value joined into a path as the last segment means the parent directory. The
+ * value joined into a path as the last segment is the current or the parent
+ * directory. `..` also names the sessions root, while `.` names the workspace
+ * directory itself — every session log in it would be moved as one entry. The
  * bin index and the per-entry `meta.json` are files on disk, which is why the
  * names read back out of them are checked again here rather than trusted.
  *
@@ -86,7 +88,10 @@ const WORKSPACE_SLUG_PATTERN = /^--[A-Za-z0-9_~-]{1,500}--$/;
  * @returns whether it is a plain segment that cannot climb.
  */
 function isSafeSegment(value) {
-  return typeof value === 'string' && SESSION_ID_PATTERN.test(value) && !value.includes('..');
+  return typeof value === 'string'
+    && SESSION_ID_PATTERN.test(value)
+    && value !== '.'
+    && !value.includes('..');
 }
 
 /**
@@ -99,6 +104,28 @@ function isInsideSessionsRoot(home, candidate) {
   const root = resolve(join(home, 'sessions'));
   const target = resolve(candidate);
   return target !== root && target.startsWith(root + sep);
+}
+
+/**
+ * Whether a path is this session's OWN log directory under the sessions root.
+ *
+ * A path read back from a bin entry must not merely be inside `sessions/`: the
+ * workspace directory one level up is also inside it, and moving THAT would
+ * sweep every session in the workspace into the bin. The name has to be the
+ * session's own directory name, directly below one workspace.
+ *
+ * @param home - DSH home directory.
+ * @param candidate - the remembered original directory.
+ * @param sessionId - the entry's session id.
+ * @returns whether a retry may treat it as this session's log.
+ */
+function isSessionDirectoryFor(home, candidate, sessionId) {
+  if (!isSafeSegment(sessionId) || !isInsideSessionsRoot(home, candidate)) return false;
+  const target = resolve(candidate);
+  const workspace = dirname(target);
+  if (dirname(workspace) !== resolve(join(home, 'sessions'))) return false;
+  const name = basename(target);
+  return name === sessionId || name === `session-${sessionId}`;
 }
 
 /** Largest request body this route buffers. */
@@ -940,7 +967,14 @@ async function missingLogs(home, sessionIds) {
 async function readIndex(home) {
   try {
     const document = JSON.parse(await readFile(indexPath(home), 'utf8'));
-    const entries = Array.isArray(document?.entries) ? document.entries : [];
+    // The index is a file on disk, so an entry read back from it is data, not
+    // a validated id. Keep only plain objects with an id this plugin itself
+    // could have written: a hand-edited or corrupted entry must never reach a
+    // path join (`readCacheFacts` builds one from the id) or crash the listing.
+    const entries = Array.isArray(document?.entries)
+      ? document.entries.filter((entry) => typeof entry === 'object' && entry !== null
+        && typeof entry.sessionId === 'string' && isSafeSegment(entry.sessionId))
+      : [];
     return {
       version: typeof document?.version === 'number' ? document.version : 1,
       retentionDays: typeof document?.retentionDays === 'number' && document.retentionDays > 0 ? document.retentionDays : DEFAULT_RETENTION_DAYS,
@@ -1078,7 +1112,8 @@ async function repairEntries(home, index) {
       // The payload's own log is the fallback: what was left behind lives in the
       // original directory, which only a deferred move still has.
       const log = await readLogFacts(join(home, TRASH_DIR, entryDirectoryName(entry), 'log'));
-      const source = log.cwd === undefined && typeof entry.originalDirectory === 'string' && isInsideSessionsRoot(home, entry.originalDirectory)
+      const source = log.cwd === undefined && typeof entry.originalDirectory === 'string'
+        && isSessionDirectoryFor(home, entry.originalDirectory, entry.sessionId)
         ? await readLogFacts(entry.originalDirectory)
         : log;
       title = title ?? source.title;
@@ -1238,7 +1273,8 @@ async function settleLeftovers(home, index) {
     // `originalDirectory` is remembered in the bin's own files, so it is only
     // believed when it still points inside the sessions root; anything else is
     // looked up again by id.
-    const remembered = typeof entry.originalDirectory === 'string' && entry.originalDirectory !== '' && isInsideSessionsRoot(home, entry.originalDirectory)
+    const remembered = typeof entry.originalDirectory === 'string' && entry.originalDirectory !== ''
+      && isSessionDirectoryFor(home, entry.originalDirectory, entry.sessionId)
       ? entry.originalDirectory
       : undefined;
     const original = remembered ?? await findSessionDirectory(home, entry.sessionId);
@@ -1523,6 +1559,22 @@ async function applyAction(home, action, sessionId, request, host) {
  * than incidental: without a Web server this plugin has nothing to serve.
  */
 export const inject = ['webServer', 'connection'];
+
+/**
+ * Serialize the bin's read-modify-write work within this process.
+ *
+ * The index is read, edited and written by several operations, and the Host
+ * also starts a retention sweep at activation. Two of those overlapping can
+ * lose one side's write (a restored entry still listed, an expired entry still
+ * held), so route actions and the sweep take turns.
+ */
+let trashWork = Promise.resolve();
+function serializeTrashWork(work) {
+  const result = trashWork.then(work, work);
+  trashWork = result.then(() => undefined, () => undefined);
+  return result;
+}
+
 /**
  * Mount the recycle-bin route and start the retention sweep.
  * @param ctx - plugin context.
@@ -1535,7 +1587,11 @@ export function apply(ctx) {
     ctx.effect(() => server.register({
       kind: 'exact',
       path: ROUTE_PATH,
-      handler: async (req, res) => {
+      // Current Hosts apply their own default (required) admission; naming it
+      // makes that explicit. Older Hosts ignore the property and keep using the
+      // legacy `requestRejection` gate below.
+      auth: 'required',
+      handler: async (req, res, peer) => {
         const reply = (status, payload) => {
           res.writeHead(status, {
             'content-type': 'application/json; charset=utf-8',
@@ -1543,8 +1599,16 @@ export function apply(ctx) {
           });
           res.end(JSON.stringify(payload));
         };
-        // Raw Web routes bypass the Connection's own fence, so this route
-        // carries the same authentication gate the sibling plugin routes use.
+        // 0.3.0 hands the handler the admitted Peer and checks the route's
+        // `auth` before dispatch; only the owner may mutate session logs.
+        // Older Hosts pass no Peer, where the gate below is the whole check.
+        const principalKind = peer?.principal?.kind;
+        if (principalKind !== undefined && principalKind !== 'owner') {
+          reply(403, { error: 'owner access required' });
+          return;
+        }
+        // Compatibility gate for Hosts whose Web routes bypassed the
+        // Connection's own fence (the old `requestRejection` API).
         if (connection !== undefined && typeof connection.requestRejection === 'function') {
           const rejection = connection.requestRejection(req);
           if (rejection !== undefined) {
@@ -1575,7 +1639,7 @@ export function apply(ctx) {
           return;
         }
         try {
-          const report = await applyAction(dshHome(), action, sessionId, payload, ctx);
+          const report = await serializeTrashWork(() => applyAction(dshHome(), action, sessionId, payload, ctx));
           reply(200, { ok: true, action, ...report });
         } catch (error) {
           if (error instanceof TrashError) {
@@ -1605,7 +1669,7 @@ export function apply(ctx) {
   // recycle bin never needs manual emptying.
   ctx.effect(() => {
     const sweep = () => {
-      purgeExpired(dshHome()).then((purged) => {
+      serializeTrashWork(() => purgeExpired(dshHome())).then((purged) => {
         if (purged.length > 0) ctx.logger?.info?.(`delete-session: purged ${String(purged.length)} expired session(s)`);
       }).catch((error) => {
         ctx.logger?.warn?.(`delete-session: retention sweep failed: ${String(error)}`);
